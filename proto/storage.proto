@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package rsp2p.storage;
+
+option go_package = "github.com/OpenGPOrg/go-reed-solomon/internal/proto/storagepb;storagepb";
+
+service StorageService {
+  rpc StoreChunk(StoreChunkRequest) returns (StoreChunkResponse);
+  rpc GetChunk(GetChunkRequest) returns (GetChunkResponse);
+  rpc HasChunk(HasChunkRequest) returns (HasChunkResponse);
+  rpc DeleteChunk(DeleteChunkRequest) returns (DeleteChunkResponse);
+  rpc GetHealth(HealthRequest) returns (HealthResponse);
+  rpc StoreCheckpoint(StoreCheckpointRequest) returns (StoreCheckpointResponse);
+}
+
+message StoreChunkRequest {
+  string chunk_id = 1;
+  int32 chunk_index = 2;
+  bytes data = 3;
+  string checksum_sha256 = 4;
+}
+
+message StoreChunkResponse {
+  bool success = 1;
+  string error_message = 2;
+  int64 bytes_written = 3;
+}
+
+message GetChunkRequest {
+  string chunk_id = 1;
+}
+
+message GetChunkResponse {
+  bool found = 1;
+  bytes data = 2;
+  string checksum_sha256 = 3;
+}
+
+message HasChunkRequest {
+  string chunk_id = 1;
+}
+
+message HasChunkResponse {
+  bool exists = 1;
+  int64 size_bytes = 2;
+}
+
+message DeleteChunkRequest {
+  string chunk_id = 1;
+}
+
+message DeleteChunkResponse {
+  bool success = 1;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string node_id = 1;
+  string status = 2;
+  int32 chunk_count = 3;
+  int64 free_bytes = 4;
+}
+
+message StoreCheckpointRequest {
+  string checkpoint_id = 1;
+  bytes serialized_payload = 2;
+  int32 k = 3;
+  int32 m = 4;
+  string serializer_name = 5;
+  string metadata_json = 6;
+}
+
+message StoreCheckpointResponse {
+  bool success = 1;
+  string error_message = 2;
+  string checkpoint_id = 3;
+  string manifest_json = 4;
+}
+
+// Length-prefixed RPC envelope used over libp2p streams (/opengp/storage/1.0.0)
+message RpcFrame {
+  string method     = 1; // e.g. "StoreChunk", "GetChunk", "StoreCheckpoint", "GetHealth"
+  bytes  payload    = 2; // serialized storagepb request or response bytes
+  bool   is_end     = 3; // true on unary response or final stream frame
+  string error_code = 4; // "", "UNAVAILABLE", "INVALID_ARGUMENT", "INTERNAL", "FRAME_TOO_LARGE"
+  string error      = 5;
+}

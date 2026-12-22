@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+bin/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Runtime & local storage
+volunteer_storage/
+input/
+output/
+peer.key
+*.tmp
+
+# OS metadata
+.DS_Store
+*.DS_Store
