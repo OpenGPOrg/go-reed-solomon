@@ -172,12 +172,14 @@ func runSeed(args []string) error {
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap peer multiaddr (repeatable or comma-separated)")
 	fs.Var(&relays, "relays", "Circuit Relay v2 multiaddr (repeatable or comma-separated)")
+	noRelay := fs.Bool("no-relay", false, "Disable relay servers completely (direct P2P only)")
+	noRelayMedia := fs.Bool("no-relay-media", false, "Allow relay for signaling/DCUtR only; forbid chunk data over relay")
 	psk := fs.String("psk", "", "Optional private network PSK (string, hex, V1 format, or file path)")
 	dir := fs.String("dir", "", "Directory to store chunks, peer.key, and DHT state")
 	timeoutSec := fs.Float64("timeout", 0, "Override RPC/DHT timeout in seconds")
 	_ = fs.Parse(args)
 
-	return runPassivePeer(p2p.RoleSeed, "KadDHT Bootstrap Seed", *nodeID, *host, *port, *advertiseHost, *dir, seeds, relays, *psk, *timeoutSec)
+	return runPassivePeer(p2p.RoleSeed, "KadDHT Bootstrap Seed", *nodeID, *host, *port, *advertiseHost, *dir, seeds, relays, *noRelay, *noRelayMedia, *psk, *timeoutSec)
 }
 
 func runPeer(args []string) error {
@@ -189,6 +191,8 @@ func runPeer(args []string) error {
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap peer multiaddr (repeatable or comma-separated)")
 	fs.Var(&relays, "relays", "Circuit Relay v2 multiaddr (repeatable or comma-separated)")
+	noRelay := fs.Bool("no-relay", false, "Disable relay servers completely (direct P2P only)")
+	noRelayMedia := fs.Bool("no-relay-media", false, "Allow relay for signaling/DCUtR only; forbid chunk data over relay")
 	psk := fs.String("psk", "", "Optional private network PSK (string, hex, V1 format, or file path)")
 	dir := fs.String("dir", "", "Directory to store chunks, peer.key, and DHT state")
 	timeoutSec := fs.Float64("timeout", 0, "Override RPC/DHT timeout in seconds")
@@ -197,7 +201,7 @@ func runPeer(args []string) error {
 	if strings.TrimSpace(*nodeID) == "" {
 		return fmt.Errorf("--node-id is required")
 	}
-	return runPassivePeer(p2p.RolePeer, "Volunteer Peer", *nodeID, *host, *port, *advertiseHost, *dir, seeds, relays, *psk, *timeoutSec)
+	return runPassivePeer(p2p.RolePeer, "Volunteer Peer", *nodeID, *host, *port, *advertiseHost, *dir, seeds, relays, *noRelay, *noRelayMedia, *psk, *timeoutSec)
 }
 
 func runPassivePeer(
@@ -210,6 +214,8 @@ func runPassivePeer(
 	dir string,
 	seeds []string,
 	relays []string,
+	noRelay bool,
+	noRelayMedia bool,
 	psk string,
 	timeoutSec float64,
 ) error {
@@ -228,6 +234,8 @@ func runPassivePeer(
 		StorageDir:    storageDir,
 		SeedAddrs:     seeds,
 		RelayAddrs:    relays,
+		NoRelay:       noRelay,
+		NoRelayMedia:  noRelayMedia,
 		PSK:           psk,
 		Timeouts:      timeouts,
 	})
@@ -253,6 +261,8 @@ type storeCLIOptions struct {
 	checkpointID string
 	seeds        []string
 	relays       []string
+	noRelay      bool
+	noRelayMedia bool
 	psk          string
 	k            int
 	m            int
@@ -267,6 +277,8 @@ func parseStoreFlags(args []string) (storeCLIOptions, error) {
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap passive peer multiaddr (required; repeatable or comma-separated)")
 	fs.Var(&relays, "relays", "Circuit Relay v2 multiaddr (repeatable or comma-separated)")
+	noRelay := fs.Bool("no-relay", false, "Disable relay servers completely (direct P2P only)")
+	noRelayMedia := fs.Bool("no-relay-media", false, "Allow relay for signaling/DCUtR only; forbid chunk data over relay")
 	psk := fs.String("psk", "", "Optional private network PSK (string, hex, V1 format, or file path)")
 	k := fs.Int("k", config.DefaultK, "Data shards (k)")
 	m := fs.Int("m", config.DefaultM, "Parity shards (m)")
@@ -304,6 +316,8 @@ func parseStoreFlags(args []string) (storeCLIOptions, error) {
 		checkpointID: *checkpointID,
 		seeds:        seeds,
 		relays:       relays,
+		noRelay:      *noRelay,
+		noRelayMedia: *noRelayMedia,
 		psk:          *psk,
 		k:            *k,
 		m:            *m,
@@ -318,9 +332,9 @@ func runStore(args []string) error {
 		return err
 	}
 
-	data, err := os.ReadFile(opts.inputPath)
+	info, err := os.Stat(opts.inputPath)
 	if err != nil {
-		return fmt.Errorf("read input file %q: %w", opts.inputPath, err)
+		return fmt.Errorf("stat input file %q: %w", opts.inputPath, err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -328,28 +342,42 @@ func runStore(args []string) error {
 
 	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), opts.timeoutSec)
 	client, err := raid.NewClient(ctx, raid.ClientConfig{
-		Host:       "",
-		Port:       0,
-		SeedAddrs:  opts.seeds,
-		RelayAddrs: opts.relays,
-		PSK:        opts.psk,
-		Timeouts:   timeouts,
+		Host:         "",
+		Port:         0,
+		SeedAddrs:    opts.seeds,
+		RelayAddrs:   opts.relays,
+		NoRelay:      opts.noRelay,
+		NoRelayMedia: opts.noRelayMedia,
+		PSK:          opts.psk,
+		Timeouts:     timeouts,
 	})
 	if err != nil {
 		return err
 	}
 	defer client.Close()
 
-	manifest, err := client.StoreCheckpoint(ctx, data, raid.StoreOptions{
+	storeOpts := raid.StoreOptions{
 		CheckpointID: opts.checkpointID,
 		K:            opts.k,
 		M:            opts.m,
 		Serializer:   opts.serializer,
 		Metadata: map[string]any{
 			"filename": filepath.Base(opts.inputPath),
-			"size":     len(data),
+			"size":     info.Size(),
 		},
-	})
+		Progress: true,
+	}
+
+	var manifest *raid.CheckpointManifest
+	if opts.serializer == "raw" {
+		manifest, err = client.StoreCheckpointFile(ctx, opts.inputPath, storeOpts)
+	} else {
+		data, rerr := os.ReadFile(opts.inputPath)
+		if rerr != nil {
+			return fmt.Errorf("read input file %q: %w", opts.inputPath, rerr)
+		}
+		manifest, err = client.StoreCheckpoint(ctx, data, storeOpts)
+	}
 	if err != nil {
 		return err
 	}
@@ -371,6 +399,8 @@ type restoreCLIOptions struct {
 	outPath      string
 	seeds        []string
 	relays       []string
+	noRelay      bool
+	noRelayMedia bool
 	psk          string
 	serializer   string
 	timeoutSec   float64
@@ -383,6 +413,8 @@ func parseRestoreFlags(args []string) (restoreCLIOptions, error) {
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap passive peer multiaddr (required; repeatable or comma-separated)")
 	fs.Var(&relays, "relays", "Circuit Relay v2 multiaddr (repeatable or comma-separated)")
+	noRelay := fs.Bool("no-relay", false, "Disable relay servers completely (direct P2P only)")
+	noRelayMedia := fs.Bool("no-relay-media", false, "Allow relay for signaling/DCUtR only; forbid chunk data over relay")
 	psk := fs.String("psk", "", "Optional private network PSK (string, hex, V1 format, or file path)")
 	serName := fs.String("serializer", "tensor", "Activation serializer: tensor, raw, or json")
 	timeoutSec := fs.Float64("timeout", 0, "Override restore/chunk/DHT timeout in seconds")
@@ -421,6 +453,8 @@ func parseRestoreFlags(args []string) (restoreCLIOptions, error) {
 		outPath:      *outPath,
 		seeds:        seeds,
 		relays:       relays,
+		noRelay:      *noRelay,
+		noRelayMedia: *noRelayMedia,
 		psk:          *psk,
 		serializer:   *serName,
 		timeoutSec:   *timeoutSec,
@@ -438,32 +472,49 @@ func runRestore(args []string) error {
 
 	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), opts.timeoutSec)
 	client, err := raid.NewClient(ctx, raid.ClientConfig{
-		Host:       "",
-		Port:       0,
-		SeedAddrs:  opts.seeds,
-		RelayAddrs: opts.relays,
-		PSK:        opts.psk,
-		Timeouts:   timeouts,
+		Host:         "",
+		Port:         0,
+		SeedAddrs:    opts.seeds,
+		RelayAddrs:   opts.relays,
+		NoRelay:      opts.noRelay,
+		NoRelayMedia: opts.noRelayMedia,
+		PSK:          opts.psk,
+		Timeouts:     timeouts,
 	})
 	if err != nil {
 		return err
 	}
 	defer client.Close()
 
-	payload, meta, err := client.RestoreCheckpoint(ctx, raid.RestoreOptions{
+	restoreOpts := raid.RestoreOptions{
 		CheckpointID: opts.checkpointID,
 		Serializer:   opts.serializer,
-	})
-	if err != nil {
-		return err
+		Progress:     true,
 	}
 
-	if err := writeFileAtomic(opts.outPath, payload); err != nil {
-		return fmt.Errorf("write restored file %q: %w", opts.outPath, err)
+	var (
+		nBytes int64
+		meta   map[string]any
+	)
+	if opts.serializer == "raw" {
+		nBytes, meta, err = client.RestoreCheckpointFile(ctx, opts.outPath, restoreOpts)
+		if err != nil {
+			return err
+		}
+	} else {
+		var payload []byte
+		payload, meta, err = client.RestoreCheckpoint(ctx, restoreOpts)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(opts.outPath, payload); err != nil {
+			return fmt.Errorf("write restored file %q: %w", opts.outPath, err)
+		}
+		nBytes = int64(len(payload))
 	}
 
 	metaJSON, _ := json.Marshal(meta)
-	fmt.Printf("Restored checkpoint [%s] to: %s (%d bytes)\n", opts.checkpointID, opts.outPath, len(payload))
+	fmt.Printf("Restored checkpoint [%s] to: %s (%d bytes)\n", opts.checkpointID, opts.outPath, nBytes)
 	fmt.Printf("  Metadata: %s\n", string(metaJSON))
 	return nil
 }

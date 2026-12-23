@@ -23,9 +23,14 @@ const (
 
 // Wire framing limits.
 const (
-	MaxFrameBytes  = 64 * 1024 * 1024 // 64 MiB maximum serialized RpcFrame size.
-	WriteChunkSize = 256 * 1024       // 256 KiB write slices to avoid muxer stalls.
+	MaxFrameBytes    = 64 * 1024 * 1024 // 64 MiB maximum serialized unary RpcFrame size.
+	StreamFrameBytes = 4 * 1024 * 1024  // 4 MiB payload chunk per streaming RpcFrame.
+	WriteChunkSize   = 256 * 1024       // 256 KiB write slices to avoid muxer stalls.
 )
+
+// DefaultDirectUpgradeWait is how long --no-relay-media waits for DCUtR hole punching
+// to upgrade a relayed connection to a direct connection before failing.
+const DefaultDirectUpgradeWait = 10 * time.Second
 
 // Default listening ports.
 const (

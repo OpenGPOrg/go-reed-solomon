@@ -37,8 +37,53 @@ const (
 	RoleClient Role = "client"
 )
 
+// ErrRelayMediaForbidden is returned when --no-relay-media is enabled and no direct
+// (non-relayed) connection can be established for a storage media stream.
+var ErrRelayMediaForbidden = errors.New("relay media transmission forbidden (--no-relay-media)")
+
+// StreamMeta captures the transport path and remote multiaddr for an inbound RPC stream.
+type StreamMeta struct {
+	Path   string // "direct" or "relayed"
+	Remote string
+}
+
+type streamMetaKey struct{}
+
+// WithStreamMeta attaches stream metadata to ctx.
+func WithStreamMeta(ctx context.Context, meta StreamMeta) context.Context {
+	return context.WithValue(ctx, streamMetaKey{}, meta)
+}
+
+// StreamMetaFromContext retrieves StreamMeta from ctx, returning ("unknown", "") if absent.
+func StreamMetaFromContext(ctx context.Context) StreamMeta {
+	if m, ok := ctx.Value(streamMetaKey{}).(StreamMeta); ok {
+		return m
+	}
+	return StreamMeta{Path: "unknown"}
+}
+
+// ConnPathInfo reports whether stream s traverses a direct connection or a relayed circuit.
+func ConnPathInfo(s network.Stream) StreamMeta {
+	if s == nil || s.Conn() == nil {
+		return StreamMeta{Path: "unknown"}
+	}
+	remote := ""
+	if ra := s.Conn().RemoteMultiaddr(); ra != nil {
+		remote = ra.String()
+	}
+	isRelayed := s.Conn().Stat().Limited || IsRelayAddr(s.Conn().RemoteMultiaddr())
+	if isRelayed {
+		return StreamMeta{Path: "relayed", Remote: remote}
+	}
+	return StreamMeta{Path: "direct", Remote: remote}
+}
+
 // RPCHandler handles a single framed RPC payload on config.StorageProtocolID.
 type RPCHandler func(ctx context.Context, req []byte) ([]byte, error)
+
+// StreamRPCHandler handles a multi-frame streaming RPC on config.StorageProtocolID.
+// firstFrame is the already-read initial RpcFrame carrying the RPC header.
+type StreamRPCHandler func(ctx context.Context, s network.Stream, firstFrame *storagepb.RpcFrame) error
 
 // RPCTarget describes one peer invocation in RPCCallFirstK.
 type RPCTarget struct {
@@ -57,6 +102,8 @@ type NodeConfig struct {
 	KeyPath         string
 	SeedAddrs       []string
 	RelayAddrs      []string
+	NoRelay         bool
+	NoRelayMedia    bool
 	PSK             string
 	MaxReservations int
 	MaxCircuits     int
@@ -108,9 +155,10 @@ type Node struct {
 	relayInfos []peer.AddrInfo
 	logger     *slog.Logger
 
-	mu           sync.RWMutex
-	handlers     map[string]RPCHandler
-	relayedAddrs []multiaddr.Multiaddr
+	mu             sync.RWMutex
+	handlers       map[string]RPCHandler
+	streamHandlers map[string]StreamRPCHandler
+	relayedAddrs   []multiaddr.Multiaddr
 
 	closeOnce sync.Once
 	closeErr  error
@@ -146,6 +194,10 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		return nil, fmt.Errorf("build listen addrs: %w", err)
 	}
 
+	if cfg.NoRelay {
+		cfg.RelayAddrs = nil
+	}
+
 	relayInfos, err := ParseAddrInfos(cfg.RelayAddrs)
 	if err != nil {
 		return nil, fmt.Errorf("parse relay addrs: %w", err)
@@ -156,11 +208,12 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 	}
 
 	n := &Node{
-		cfg:        cfg,
-		seedInfos:  seedInfos,
-		relayInfos: relayInfos,
-		handlers:   make(map[string]RPCHandler),
-		logger:     slog.Default().With("component", "p2p", "role", string(cfg.Role), "node_id", cfg.NodeID),
+		cfg:            cfg,
+		seedInfos:      seedInfos,
+		relayInfos:     relayInfos,
+		handlers:       make(map[string]RPCHandler),
+		streamHandlers: make(map[string]StreamRPCHandler),
+		logger:         slog.Default().With("component", "p2p", "role", string(cfg.Role), "node_id", cfg.NodeID),
 	}
 
 	opts := []libp2p.Option{
@@ -495,6 +548,121 @@ func (n *Node) RegisterRPCHandler(method string, h RPCHandler) {
 	n.handlers[method] = h
 }
 
+// RegisterStreamRPCHandler registers a streaming RPC handler under method name.
+func (n *Node) RegisterStreamRPCHandler(method string, h StreamRPCHandler) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.streamHandlers == nil {
+		n.streamHandlers = make(map[string]StreamRPCHandler)
+	}
+	n.streamHandlers[method] = h
+}
+
+// NoRelayMedia reports whether relay media forwarding is strictly forbidden.
+func (n *Node) NoRelayMedia() bool {
+	if n == nil {
+		return false
+	}
+	return n.cfg.NoRelayMedia
+}
+
+// OpenStorageStream opens a /opengp/storage/1.0.0 stream to targetID.
+// When --no-relay-media is enabled, relayed connections are permitted only for
+// signaling/DCUtR hole punching; the storage stream itself must be direct.
+func (n *Node) OpenStorageStream(ctx context.Context, targetID peer.ID, targetAddrs []multiaddr.Multiaddr) (network.Stream, error) {
+	if n == nil || n.host == nil {
+		return nil, errors.New("node is not running")
+	}
+	if dialable := filterDialableAddrs(targetAddrs); len(dialable) > 0 {
+		n.host.Peerstore().AddAddrs(targetID, dialable, peerstore.TempAddrTTL)
+	}
+
+	if !n.cfg.NoRelayMedia {
+		return n.host.NewStream(
+			network.WithAllowLimitedConn(ctx, "storage"),
+			targetID,
+			protocol.ID(config.StorageProtocolID),
+		)
+	}
+
+	// Ensure a direct connection exists; if only relayed/disconnected, signal and wait for DCUtR.
+	if !n.hasDirectConn(targetID) {
+		if !n.cfg.NoRelay {
+			sigCtx, sigCancel := context.WithTimeout(ctx, config.DefaultDirectUpgradeWait)
+			_ = n.host.Connect(network.WithAllowLimitedConn(sigCtx, "dcutr-signal"), peer.AddrInfo{
+				ID:    targetID,
+				Addrs: n.host.Peerstore().Addrs(targetID),
+			})
+			sigCancel()
+		}
+
+		waitDur := config.DefaultDirectUpgradeWait
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem < waitDur {
+				waitDur = rem
+			}
+		}
+		if waitDur > 0 {
+			deadline := time.Now().Add(waitDur)
+			var lastDirectDial time.Time
+			for !n.hasDirectConn(targetID) {
+				if time.Now().After(deadline) || ctx.Err() != nil {
+					break
+				}
+				if time.Since(lastDirectDial) >= time.Second {
+					lastDirectDial = time.Now()
+					if directAddrs := nonRelayAddrs(n.host.Peerstore().Addrs(targetID)); len(directAddrs) > 0 {
+						dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
+						_ = n.host.Connect(dctx, peer.AddrInfo{ID: targetID, Addrs: directAddrs})
+						dcancel()
+					}
+				}
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+				}
+			}
+		}
+	}
+
+	if !n.hasDirectConn(targetID) {
+		return nil, fmt.Errorf("%w: no direct connection to %s after hole-punch wait", ErrRelayMediaForbidden, targetID)
+	}
+
+	s, err := n.host.NewStream(ctx, targetID, protocol.ID(config.StorageProtocolID))
+	if err != nil {
+		return nil, err
+	}
+	info := ConnPathInfo(s)
+	if info.Path == "relayed" {
+		_ = s.Reset()
+		return nil, fmt.Errorf("%w: stream to %s resolved to relayed path %s", ErrRelayMediaForbidden, targetID, info.Remote)
+	}
+	return s, nil
+}
+
+func (n *Node) hasDirectConn(pid peer.ID) bool {
+	for _, c := range n.host.Network().ConnsToPeer(pid) {
+		if !c.Stat().Limited && !IsRelayAddr(c.RemoteMultiaddr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func nonRelayAddrs(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	var out []multiaddr.Multiaddr
+	for _, a := range addrs {
+		if a == nil || IsRelayAddr(a) || IsWildcardAddr(a) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // ConnectPeer parses addrStr, connects to the peer (allowing relayed circuits),
 // and waits briefly for Identify to populate supported protocols.
 func (n *Node) ConnectPeer(ctx context.Context, addrStr string) (peer.ID, error) {
@@ -734,15 +902,7 @@ func (n *Node) RPCCall(
 	if n == nil || n.host == nil {
 		return nil, errors.New("node is not running")
 	}
-	if dialable := filterDialableAddrs(targetAddrs); len(dialable) > 0 {
-		n.host.Peerstore().AddAddrs(targetID, dialable, peerstore.TempAddrTTL)
-	}
-
-	s, err := n.host.NewStream(
-		network.WithAllowLimitedConn(ctx, "storage"),
-		targetID,
-		protocol.ID(config.StorageProtocolID),
-	)
+	s, err := n.OpenStorageStream(ctx, targetID, targetAddrs)
 	if err != nil {
 		return nil, fmt.Errorf("open stream to %s for %s: %w", targetID, method, err)
 	}
@@ -934,9 +1094,18 @@ func (n *Node) waitForIdentifyProtocols(ctx context.Context, pid peer.ID, maxWai
 	}
 }
 
+func isMediaMethod(method string) bool {
+	switch method {
+	case "StoreChunk", "StoreChunkStream", "GetChunk", "GetChunkStream", "StoreCheckpoint", "StoreCheckpointStream":
+		return true
+	default:
+		return false
+	}
+}
+
 func (n *Node) handleRPCStream(s network.Stream) {
 	defer s.Close()
-	_ = s.SetDeadline(time.Now().Add(5 * time.Minute))
+	_ = s.SetDeadline(time.Now().Add(2 * time.Minute))
 
 	reqFrame, err := ReadFrame(s, config.MaxFrameBytes)
 	if err != nil {
@@ -944,9 +1113,33 @@ func (n *Node) handleRPCStream(s network.Stream) {
 		return
 	}
 
+	meta := ConnPathInfo(s)
+	if n.cfg.NoRelayMedia && meta.Path == "relayed" && isMediaMethod(reqFrame.Method) {
+		n.logger.Warn("rejected relayed media RPC (--no-relay-media)", "method", reqFrame.Method, "remote", meta.Remote)
+		resp := &storagepb.RpcFrame{
+			Method:    reqFrame.Method,
+			IsEnd:     true,
+			ErrorCode: "RELAY_MEDIA_FORBIDDEN",
+			Error:     ErrRelayMediaForbidden.Error(),
+		}
+		_ = WriteFrame(s, resp, config.MaxFrameBytes)
+		_ = s.CloseWrite()
+		return
+	}
+
 	n.mu.RLock()
+	streamHandler := n.streamHandlers[reqFrame.Method]
 	handler := n.handlers[reqFrame.Method]
 	n.mu.RUnlock()
+
+	if streamHandler != nil {
+		ctx := WithStreamMeta(context.Background(), meta)
+		if err := invokeStreamRPCHandler(streamHandler, ctx, s, reqFrame); err != nil {
+			n.logger.Warn("stream RPC handler failed", "method", reqFrame.Method, "path", meta.Path, "remote", meta.Remote, "err", err)
+			_ = s.Reset()
+		}
+		return
+	}
 
 	if handler == nil {
 		resp := &storagepb.RpcFrame{
@@ -963,7 +1156,8 @@ func (n *Node) handleRPCStream(s network.Stream) {
 		return
 	}
 
-	respBytes, callErr := invokeRPCHandler(handler, reqFrame.Payload)
+	ctx := WithStreamMeta(context.Background(), meta)
+	respBytes, callErr := invokeRPCHandler(handler, ctx, reqFrame.Payload)
 	var respFrame *storagepb.RpcFrame
 	if callErr != nil {
 		code := "INTERNAL"
@@ -996,12 +1190,21 @@ func (n *Node) handleRPCStream(s network.Stream) {
 	_ = s.CloseWrite()
 }
 
-func invokeRPCHandler(h RPCHandler, payload []byte) (resp []byte, err error) {
+func invokeRPCHandler(h RPCHandler, ctx context.Context, payload []byte) (resp []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			resp = nil
 			err = fmt.Errorf("handler panic: %v", r)
 		}
 	}()
-	return h(context.Background(), payload)
+	return h(ctx, payload)
+}
+
+func invokeStreamRPCHandler(h StreamRPCHandler, ctx context.Context, s network.Stream, first *storagepb.RpcFrame) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("stream handler panic: %v", r)
+		}
+	}()
+	return h(ctx, s, first)
 }
