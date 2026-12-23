@@ -588,12 +588,15 @@ func (n *Node) OpenStorageStream(ctx context.Context, targetID peer.ID, targetAd
 	// Ensure a direct connection exists; if only relayed/disconnected, signal and wait for DCUtR.
 	if !n.hasDirectConn(targetID) {
 		if !n.cfg.NoRelay {
-			sigCtx, sigCancel := context.WithTimeout(ctx, config.DefaultDirectUpgradeWait)
-			_ = n.host.Connect(network.WithAllowLimitedConn(sigCtx, "dcutr-signal"), peer.AddrInfo{
-				ID:    targetID,
-				Addrs: n.host.Peerstore().Addrs(targetID),
-			})
-			sigCancel()
+			sigAddrs := mergeUniqueMultiaddrs(n.host.Peerstore().Addrs(targetID), n.synthesizedCircuitAddrs(targetID))
+			if len(sigAddrs) > 0 {
+				sigCtx, sigCancel := context.WithTimeout(ctx, config.DefaultDirectUpgradeWait)
+				_ = n.host.Connect(network.WithAllowLimitedConn(sigCtx, "dcutr-signal"), peer.AddrInfo{
+					ID:    targetID,
+					Addrs: sigAddrs,
+				})
+				sigCancel()
+			}
 		}
 
 		waitDur := config.DefaultDirectUpgradeWait
@@ -659,6 +662,50 @@ func nonRelayAddrs(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 			continue
 		}
 		out = append(out, a)
+	}
+	return out
+}
+
+// synthesizedCircuitAddrs builds <relay>/p2p/<relayID>/p2p-circuit signaling addrs
+// from configured relays so fresh clients can initiate DCUtR even when a manifest
+// only lists the target peer's direct addresses.
+func (n *Node) synthesizedCircuitAddrs(targetID peer.ID) []multiaddr.Multiaddr {
+	if len(n.relayInfos) == 0 || targetID == "" {
+		return nil
+	}
+	var out []multiaddr.Multiaddr
+	for _, ri := range n.relayInfos {
+		if ri.ID == "" || ri.ID == targetID {
+			continue
+		}
+		for _, ra := range ri.Addrs {
+			if ra == nil || IsRelayAddr(ra) {
+				continue
+			}
+			full := fmt.Sprintf("%s/p2p/%s/p2p-circuit", ra.String(), ri.ID.String())
+			if ma, err := multiaddr.NewMultiaddr(full); err == nil {
+				out = append(out, ma)
+			}
+		}
+	}
+	return out
+}
+
+func mergeUniqueMultiaddrs(a, b []multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]multiaddr.Multiaddr, 0, len(a)+len(b))
+	for _, list := range [][]multiaddr.Multiaddr{a, b} {
+		for _, m := range list {
+			if m == nil {
+				continue
+			}
+			k := m.String()
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, m)
+		}
 	}
 	return out
 }

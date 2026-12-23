@@ -222,3 +222,68 @@ func TestNoRelayMediaRejectsRelayedStorageStream(t *testing.T) {
 		t.Fatalf("expected ErrRelayMediaForbidden, got: %v", err)
 	}
 }
+
+func TestNoRelayMediaSynthesizesCircuitForSignaling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+
+	relayCfg := p2p.DefaultNodeConfig(p2p.RoleRelay)
+	relayCfg.ListenHost = "127.0.0.1"
+	relayCfg.ListenPort = 0
+	relayCfg.KeyPath = filepath.Join(dir, "relay.key")
+	relayNode, err := p2p.NewNode(ctx, relayCfg)
+	if err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	defer relayNode.Close()
+
+	targetCfg := p2p.DefaultNodeConfig(p2p.RolePeer)
+	targetCfg.NodeID = "target"
+	targetCfg.ListenHost = "127.0.0.1"
+	targetCfg.ListenPort = 0
+	targetCfg.KeyPath = filepath.Join(dir, "target.key")
+	targetCfg.RelayAddrs = relayNode.ListenAddrs()
+	targetCfg.NoRelayMedia = true
+	targetNode, err := p2p.NewNode(ctx, targetCfg)
+	if err != nil {
+		t.Fatalf("start target: %v", err)
+	}
+	defer targetNode.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(targetNode.RelayedAddrs()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(targetNode.RelayedAddrs()) == 0 {
+		t.Fatalf("target did not obtain a relay reservation")
+	}
+
+	clientCfg := p2p.DefaultNodeConfig(p2p.RoleClient)
+	clientCfg.NodeID = "client"
+	clientCfg.ListenHost = "127.0.0.1"
+	clientCfg.ListenPort = 0
+	clientCfg.KeyPath = filepath.Join(dir, "client.key")
+	clientCfg.RelayAddrs = relayNode.ListenAddrs()
+	clientCfg.NoRelayMedia = true
+	clientNode, err := p2p.NewNode(ctx, clientCfg)
+	if err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	defer clientNode.Close()
+
+	// Pass NO targetAddrs (simulating a manifest missing /p2p-circuit).
+	// OpenStorageStream should synthesize <relay>/p2p-circuit/p2p/<targetID> to signal via relay.
+	callCtx, callCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer callCancel()
+	_, err = clientNode.OpenStorageStream(callCtx, targetNode.PeerID(), nil)
+	if !errors.Is(err, p2p.ErrRelayMediaForbidden) {
+		t.Fatalf("expected ErrRelayMediaForbidden, got: %v", err)
+	}
+
+	conns := clientNode.Host().Network().ConnsToPeer(targetNode.PeerID())
+	if len(conns) == 0 {
+		t.Fatalf("expected client to establish a signaling connection to target via synthesized circuit addr")
+	}
+}
