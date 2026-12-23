@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -225,7 +226,11 @@ func NewNode(ctx context.Context, cfg NodeConfig) (*Node, error) {
 		libp2p.EnableRelay(),
 		libp2p.EnableHolePunching(),
 		libp2p.EnableAutoNATv2(),
-		libp2p.AddrsFactory(BuildAddrsFactory(cfg.AdvertiseHost, n.getRelayedMultiaddrs)),
+		libp2p.AddrsFactory(BuildAddrsFactoryWithOptions(
+			cfg.AdvertiseHost,
+			cfg.Role == RoleClient && strings.TrimSpace(cfg.ListenHost) == "",
+			n.getRelayedMultiaddrs,
+		)),
 	}
 	if enableQUIC {
 		opts = append(opts, libp2p.Transport(quic.NewTransport))

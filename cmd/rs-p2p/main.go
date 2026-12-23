@@ -259,6 +259,7 @@ func runPassivePeer(
 type storeCLIOptions struct {
 	inputPath    string
 	checkpointID string
+	host         string
 	seeds        []string
 	relays       []string
 	noRelay      bool
@@ -274,6 +275,7 @@ func parseStoreFlags(args []string) (storeCLIOptions, error) {
 	fs := flag.NewFlagSet("store", flag.ContinueOnError)
 	inputPath := fs.String("input", "", "Path to input file to store (required)")
 	checkpointID := fs.String("checkpoint-id", "", "Optional checkpoint ID")
+	host := fs.String("host", "", "Host interface to bind (default: dual-stack IPv4+IPv6)")
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap passive peer multiaddr (required; repeatable or comma-separated)")
 	fs.Var(&relays, "relays", "Circuit Relay v2 multiaddr (repeatable or comma-separated)")
@@ -314,6 +316,7 @@ func parseStoreFlags(args []string) (storeCLIOptions, error) {
 	return storeCLIOptions{
 		inputPath:    resolvedInput,
 		checkpointID: *checkpointID,
+		host:         *host,
 		seeds:        seeds,
 		relays:       relays,
 		noRelay:      *noRelay,
@@ -342,7 +345,7 @@ func runStore(args []string) error {
 
 	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), opts.timeoutSec)
 	client, err := raid.NewClient(ctx, raid.ClientConfig{
-		Host:         "",
+		Host:         opts.host,
 		Port:         0,
 		SeedAddrs:    opts.seeds,
 		RelayAddrs:   opts.relays,
@@ -397,6 +400,7 @@ func runStore(args []string) error {
 type restoreCLIOptions struct {
 	checkpointID string
 	outPath      string
+	host         string
 	seeds        []string
 	relays       []string
 	noRelay      bool
@@ -410,6 +414,7 @@ func parseRestoreFlags(args []string) (restoreCLIOptions, error) {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	checkpointID := fs.String("checkpoint-id", "", "Checkpoint ID to restore (required)")
 	outPath := fs.String("out", "", "Path to write restored data (required)")
+	host := fs.String("host", "", "Host interface to bind (default: dual-stack IPv4+IPv6)")
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap passive peer multiaddr (required; repeatable or comma-separated)")
 	fs.Var(&relays, "relays", "Circuit Relay v2 multiaddr (repeatable or comma-separated)")
@@ -451,6 +456,7 @@ func parseRestoreFlags(args []string) (restoreCLIOptions, error) {
 	return restoreCLIOptions{
 		checkpointID: resolvedID,
 		outPath:      *outPath,
+		host:         *host,
 		seeds:        seeds,
 		relays:       relays,
 		noRelay:      *noRelay,
@@ -472,7 +478,7 @@ func runRestore(args []string) error {
 
 	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), opts.timeoutSec)
 	client, err := raid.NewClient(ctx, raid.ClientConfig{
-		Host:         "",
+		Host:         opts.host,
 		Port:         0,
 		SeedAddrs:    opts.seeds,
 		RelayAddrs:   opts.relays,

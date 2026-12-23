@@ -138,6 +138,13 @@ func BuildListenAddrs(listenHost string, port int, enableQUIC bool) ([]string, e
 // listen addrs onto advertiseHost, filters temporary/deprecated IPv6 SLAAC addrs,
 // and appends active relayed /p2p-circuit addresses returned by getRelayed.
 func BuildAddrsFactory(advertiseHost string, getRelayed func() []multiaddr.Multiaddr) func([]multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	return BuildAddrsFactoryWithOptions(advertiseHost, false, getRelayed)
+}
+
+// BuildAddrsFactoryWithOptions behaves like BuildAddrsFactory, with keepTempIPv6
+// allowing ephemeral clients (RoleClient on wildcard bind) to retain temporary IPv6
+// SLAAC addresses so DCUtR advertises the same source IPv6 used by outbound UDP sockets.
+func BuildAddrsFactoryWithOptions(advertiseHost string, keepTempIPv6 bool, getRelayed func() []multiaddr.Multiaddr) func([]multiaddr.Multiaddr) []multiaddr.Multiaddr {
 	adv := strings.TrimSpace(advertiseHost)
 	advIP := net.ParseIP(adv)
 	advProto := ""
@@ -181,7 +188,10 @@ func BuildAddrsFactory(advertiseHost string, getRelayed func() []multiaddr.Multi
 				}
 			}
 		} else {
-			tempV6 := temporaryIPv6Set()
+			var tempV6 map[[16]byte]struct{}
+			if !keepTempIPv6 {
+				tempV6 = temporaryIPv6Set()
+			}
 			var directAll []multiaddr.Multiaddr
 			var directFiltered []multiaddr.Multiaddr
 			var relayedIn []multiaddr.Multiaddr
@@ -192,7 +202,7 @@ func BuildAddrsFactory(advertiseHost string, getRelayed func() []multiaddr.Multi
 					continue
 				}
 				directAll = append(directAll, a)
-				if isTemporaryIPv6(a, tempV6) {
+				if !keepTempIPv6 && isTemporaryIPv6(a, tempV6) {
 					continue
 				}
 				directFiltered = append(directFiltered, a)
