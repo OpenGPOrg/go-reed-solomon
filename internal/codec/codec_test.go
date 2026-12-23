@@ -3,6 +3,8 @@ package codec
 import (
 	"bytes"
 	"crypto/rand"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -115,6 +117,70 @@ func TestRSCodecErrors(t *testing.T) {
 	for _, tc := range cases {
 		if _, err := c.Decode(tc.avail, tc.idxs, tc.origLen); err == nil {
 			t.Errorf("%s: expected error, got nil", tc.name)
+		}
+	}
+}
+
+func TestRSCodecEncodeFileDecodeFilesRoundTrip(t *testing.T) {
+	c, err := New(2, 1)
+	if err != nil {
+		t.Fatalf("New(2, 1) failed: %v", err)
+	}
+	dir := t.TempDir()
+
+	// Test empty, tiny odd, and multi-stripe (> DefaultStripeBytes) sizes.
+	sizes := []int{0, 1, 17, DefaultStripeBytes*2 + 12345}
+	for _, size := range sizes {
+		payload := make([]byte, size)
+		if size > 0 {
+			if _, err := rand.Read(payload); err != nil {
+				t.Fatalf("rand.Read(%d): %v", size, err)
+			}
+		}
+
+		srcPath := filepath.Join(dir, "src.bin")
+		if err := os.WriteFile(srcPath, payload, 0o600); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+
+		dstPaths := []string{
+			filepath.Join(dir, "s0.chunk"),
+			filepath.Join(dir, "s1.chunk"),
+			filepath.Join(dir, "s2.chunk"),
+		}
+		origLen, shardSize, sums, err := c.EncodeFile(srcPath, dstPaths)
+		if err != nil {
+			t.Fatalf("EncodeFile(size=%d): %v", size, err)
+		}
+		if origLen != int64(size) {
+			t.Fatalf("origLen=%d want %d", origLen, size)
+		}
+		if len(sums) != 3 || shardSize <= 0 {
+			t.Fatalf("unexpected shardSize=%d len(sums)=%d", shardSize, len(sums))
+		}
+
+		// Verify all drop-1 combinations produce exact original bytes.
+		for drop := 0; drop < 3; drop++ {
+			var paths []string
+			var idxs []int
+			for i := 0; i < 3; i++ {
+				if i == drop {
+					continue
+				}
+				paths = append(paths, dstPaths[i])
+				idxs = append(idxs, i)
+			}
+			outPath := filepath.Join(dir, "out.bin")
+			if err := c.DecodeFiles(paths, idxs, origLen, outPath); err != nil {
+				t.Fatalf("DecodeFiles(size=%d, drop=%d): %v", size, drop, err)
+			}
+			got, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("read out: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("DecodeFiles(size=%d, drop=%d) payload mismatch", size, drop)
+			}
 		}
 	}
 }

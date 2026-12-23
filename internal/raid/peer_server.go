@@ -31,6 +31,8 @@ type PeerServerConfig struct {
 	StorageDir      string
 	SeedAddrs       []string
 	RelayAddrs      []string
+	NoRelay         bool
+	NoRelayMedia    bool
 	PSK             string
 	RefreshInterval time.Duration
 	Timeouts        config.Timeouts
@@ -101,6 +103,8 @@ func (ps *PeerServer) Start(ctx context.Context) error {
 	nodeCfg.KeyPath = filepath.Join(ps.cfg.StorageDir, "peer.key")
 	nodeCfg.SeedAddrs = seeds
 	nodeCfg.RelayAddrs = ps.cfg.RelayAddrs
+	nodeCfg.NoRelay = ps.cfg.NoRelay
+	nodeCfg.NoRelayMedia = ps.cfg.NoRelayMedia
 	nodeCfg.PSK = ps.cfg.PSK
 	nodeCfg.Timeouts = ps.cfg.Timeouts
 

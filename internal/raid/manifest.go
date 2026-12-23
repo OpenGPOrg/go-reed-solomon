@@ -26,7 +26,7 @@ type CheckpointManifest struct {
 	CheckpointID        string         `json:"checkpoint_id"`
 	K                   int            `json:"k"`
 	M                   int            `json:"m"`
-	OriginalLength      int            `json:"original_length"`
+	OriginalLength      int64          `json:"original_length"`
 	Serializer          string         `json:"serializer"`
 	CreatedAt           float64        `json:"created_at"`
 	UpdatedAt           float64        `json:"updated_at,omitempty"`

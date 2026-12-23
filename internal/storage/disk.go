@@ -2,8 +2,11 @@
 package storage
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -108,6 +111,78 @@ func (s *DiskStorage) WriteChunk(chunkID string, data []byte) (int64, error) {
 	}
 	cleanup = false
 	return int64(n), nil
+}
+
+// WriteChunkFromReader streams r atomically to disk via temp file + fsync + rename
+// while computing SHA-256. If expectedSHA256 is non-empty and mismatches, the temp file
+// is discarded and an error is returned.
+func (s *DiskStorage) WriteChunkFromReader(chunkID string, r io.Reader, expectedSHA256 string) (int64, string, error) {
+	target, err := s.chunkPath(chunkID)
+	if err != nil {
+		return 0, "", err
+	}
+
+	tmp, err := os.CreateTemp(s.dir, "."+chunkID+".*.tmp")
+	if err != nil {
+		return 0, "", fmt.Errorf("create temp chunk file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, hasher), r)
+	if err != nil {
+		_ = tmp.Close()
+		return 0, "", fmt.Errorf("stream chunk to disk: %w", err)
+	}
+	actualSum := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA256 != "" && actualSum != expectedSHA256 {
+		_ = tmp.Close()
+		return 0, actualSum, fmt.Errorf("checksum verification failed: got %s want %s", actualSum, expectedSHA256)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return 0, "", fmt.Errorf("sync temp chunk file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, "", fmt.Errorf("close temp chunk file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return 0, "", fmt.Errorf("rename temp chunk file: %w", err)
+	}
+	cleanup = false
+	return n, actualSum, nil
+}
+
+// OpenChunk opens chunkID for streaming reads. Returns (nil, 0, nil) if absent.
+func (s *DiskStorage) OpenChunk(chunkID string) (*os.File, int64, error) {
+	target, err := s.chunkPath(chunkID)
+	if err != nil {
+		return nil, 0, err
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, nil
+		}
+		return nil, 0, fmt.Errorf("open chunk %q: %w", chunkID, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("stat chunk %q: %w", chunkID, err)
+	}
+	return f, info.Size(), nil
+}
+
+// ChunkPath validates chunkID and returns its on-disk path.
+func (s *DiskStorage) ChunkPath(chunkID string) (string, error) {
+	return s.chunkPath(chunkID)
 }
 
 // ReadChunk reads chunk bytes from disk. It returns (nil, false, nil) if absent.

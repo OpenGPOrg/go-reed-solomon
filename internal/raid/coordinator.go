@@ -27,10 +27,12 @@ type ClientConfig struct {
 	ClientID   string
 	Host       string
 	Port       int
-	SeedAddrs  []string
-	RelayAddrs []string
-	PSK        string
-	Timeouts   config.Timeouts
+	SeedAddrs    []string
+	RelayAddrs   []string
+	NoRelay      bool
+	NoRelayMedia bool
+	PSK          string
+	Timeouts     config.Timeouts
 }
 
 // StoreOptions configures Reed-Solomon encoding and dispersal for a checkpoint.
@@ -41,12 +43,14 @@ type StoreOptions struct {
 	Serializer   string
 	Metadata     map[string]any
 	PreferPeer   string
+	Progress     bool
 }
 
 // RestoreOptions configures parallel first-k shard recovery for a checkpoint.
 type RestoreOptions struct {
 	CheckpointID string
 	Serializer   string
+	Progress     bool
 }
 
 // Client handles client-side checkpoint dispersal and parallel first-k reconstruction.
@@ -69,6 +73,8 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	nodeCfg.ListenPort = cfg.Port
 	nodeCfg.SeedAddrs = cfg.SeedAddrs
 	nodeCfg.RelayAddrs = cfg.RelayAddrs
+	nodeCfg.NoRelay = cfg.NoRelay
+	nodeCfg.NoRelayMedia = cfg.NoRelayMedia
 	nodeCfg.PSK = cfg.PSK
 	nodeCfg.Timeouts = cfg.Timeouts
 
@@ -358,7 +364,7 @@ func (c *Client) RestoreCheckpoint(ctx context.Context, opts RestoreOptions) ([]
 	if err != nil {
 		return nil, nil, err
 	}
-	reconstructed, err := rs.Decode(blocks, indices, manifest.OriginalLength)
+	reconstructed, err := rs.Decode(blocks, indices, int(manifest.OriginalLength))
 	if err != nil {
 		return nil, nil, fmt.Errorf("RS decode checkpoint [%s]: %w", opts.CheckpointID, err)
 	}

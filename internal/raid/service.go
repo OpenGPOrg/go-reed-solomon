@@ -55,6 +55,7 @@ func (s *Service) RegisterHandlers(node *p2p.Node) {
 	node.RegisterRPCHandler("DeleteChunk", s.rpcDeleteChunk)
 	node.RegisterRPCHandler("GetHealth", s.rpcGetHealth)
 	node.RegisterRPCHandler("StoreCheckpoint", s.rpcStoreCheckpoint)
+	s.registerStreamHandlers(node)
 }
 
 func (s *Service) rpcStoreChunk(ctx context.Context, raw []byte) ([]byte, error) {
@@ -106,7 +107,9 @@ func (s *Service) rpcStoreCheckpoint(ctx context.Context, raw []byte) ([]byte, e
 }
 
 // StoreChunk verifies the optional SHA-256 checksum and writes chunk bytes atomically.
-func (s *Service) StoreChunk(_ context.Context, req *storagepb.StoreChunkRequest) *storagepb.StoreChunkResponse {
+func (s *Service) StoreChunk(ctx context.Context, req *storagepb.StoreChunkRequest) *storagepb.StoreChunkResponse {
+	start := time.Now()
+	meta := p2p.StreamMetaFromContext(ctx)
 	if req.ChecksumSha256 != "" {
 		sum := sha256Hex(req.Data)
 		if sum != req.ChecksumSha256 {
@@ -126,6 +129,15 @@ func (s *Service) StoreChunk(_ context.Context, req *storagepb.StoreChunkRequest
 			ErrorMessage: err.Error(),
 		}
 	}
+	elapsed := time.Since(start)
+	s.logger.Info("chunk received",
+		"chunk_id", req.ChunkId,
+		"bytes", written,
+		"elapsed_ms", elapsed.Milliseconds(),
+		"rate_mib_s", fmt.Sprintf("%.2f", transferRateMiB(written, elapsed)),
+		"path", meta.Path,
+		"remote", meta.Remote,
+	)
 	return &storagepb.StoreChunkResponse{
 		Success:      true,
 		BytesWritten: written,
@@ -133,11 +145,22 @@ func (s *Service) StoreChunk(_ context.Context, req *storagepb.StoreChunkRequest
 }
 
 // GetChunk reads chunk bytes from disk and returns them with their SHA-256 digest.
-func (s *Service) GetChunk(_ context.Context, req *storagepb.GetChunkRequest) *storagepb.GetChunkResponse {
+func (s *Service) GetChunk(ctx context.Context, req *storagepb.GetChunkRequest) *storagepb.GetChunkResponse {
+	start := time.Now()
+	meta := p2p.StreamMetaFromContext(ctx)
 	data, found, err := s.store.ReadChunk(req.ChunkId)
 	if err != nil || !found {
 		return &storagepb.GetChunkResponse{Found: false}
 	}
+	elapsed := time.Since(start)
+	s.logger.Info("chunk sent",
+		"chunk_id", req.ChunkId,
+		"bytes", len(data),
+		"elapsed_ms", elapsed.Milliseconds(),
+		"rate_mib_s", fmt.Sprintf("%.2f", transferRateMiB(int64(len(data)), elapsed)),
+		"path", meta.Path,
+		"remote", meta.Remote,
+	)
 	return &storagepb.GetChunkResponse{
 		Found:          true,
 		Data:           data,
@@ -483,7 +506,7 @@ func (s *Service) StoreCheckpoint(ctx context.Context, req *storagepb.StoreCheck
 		CheckpointID:        chkID,
 		K:                   k,
 		M:                   m,
-		OriginalLength:      origLen,
+		OriginalLength:      int64(origLen),
 		Serializer:          serName,
 		CreatedAt:           now,
 		UpdatedAt:           now,
