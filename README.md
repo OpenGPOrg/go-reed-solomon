@@ -74,8 +74,8 @@ make build
 ./bin/rs-p2p peer --node-id p5 --host 127.0.0.1 --port 4006 --seeds "$SEED_ADDR"
 
 # Store and restore (tolerates any 2 peers offline with default k=4, m=2)
-./bin/rs-p2p store ./sample.bin --checkpoint-id demo1 --serializer raw --seeds "$SEED_ADDR"
-./bin/rs-p2p restore demo1 --serializer raw --seeds "$SEED_ADDR" --out ./restored.bin
+./bin/rs-p2p store --input ./sample.bin --checkpoint-id demo1 --serializer raw --seeds "$SEED_ADDR"
+./bin/rs-p2p restore --checkpoint-id demo1 --serializer raw --seeds "$SEED_ADDR" --out ./restored.bin
 ```
 
 ## WAN Dual-Stack QUIC/TCP + Relay Quickstart
@@ -89,8 +89,8 @@ make build
 ./bin/rs-p2p peer --node-id p1 --port 4001 --relays "$RELAY_ADDR" --seeds "$SEED_ADDR"
 
 # Store and restore from any machine
-./bin/rs-p2p store ./checkpoint.bin --checkpoint-id wan1 --serializer raw --relays "$RELAY_ADDR" --seeds "$SEED_ADDR"
-./bin/rs-p2p restore wan1 --serializer raw --relays "$RELAY_ADDR" --seeds "$SEED_ADDR" --out ./restored.bin
+./bin/rs-p2p store --input ./checkpoint.bin --checkpoint-id wan1 --serializer raw --relays "$RELAY_ADDR" --seeds "$SEED_ADDR"
+./bin/rs-p2p restore --checkpoint-id wan1 --serializer raw --relays "$RELAY_ADDR" --seeds "$SEED_ADDR" --out ./restored.bin
 ```
 
 ## Roadmap

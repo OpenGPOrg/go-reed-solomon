@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -71,6 +72,9 @@ func main() {
 		os.Exit(1)
 	}
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -244,8 +248,21 @@ func runPassivePeer(
 	return nil
 }
 
-func runStore(args []string) error {
-	fs := flag.NewFlagSet("store", flag.ExitOnError)
+type storeCLIOptions struct {
+	inputPath    string
+	checkpointID string
+	seeds        []string
+	relays       []string
+	psk          string
+	k            int
+	m            int
+	serializer   string
+	timeoutSec   float64
+}
+
+func parseStoreFlags(args []string) (storeCLIOptions, error) {
+	fs := flag.NewFlagSet("store", flag.ContinueOnError)
+	inputPath := fs.String("input", "", "Path to input file to store (required)")
 	checkpointID := fs.String("checkpoint-id", "", "Optional checkpoint ID")
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap passive peer multiaddr (required; repeatable or comma-separated)")
@@ -255,31 +272,67 @@ func runStore(args []string) error {
 	m := fs.Int("m", config.DefaultM, "Parity shards (m)")
 	serName := fs.String("serializer", "tensor", "Activation serializer: tensor, raw, or json")
 	timeoutSec := fs.Float64("timeout", 0, "Override store RPC/DHT timeout in seconds")
-	_ = fs.Parse(args)
-
-	if fs.NArg() < 1 {
-		return fmt.Errorf("input file path is required")
+	if err := fs.Parse(args); err != nil {
+		return storeCLIOptions{}, err
 	}
+
+	resolvedInput := strings.TrimSpace(*inputPath)
+	if resolvedInput != "" {
+		if fs.NArg() > 0 {
+			return storeCLIOptions{}, fmt.Errorf("unexpected positional arguments %v when --input is set", fs.Args())
+		}
+	} else {
+		switch fs.NArg() {
+		case 0:
+			return storeCLIOptions{}, fmt.Errorf("--input is required")
+		case 1:
+			resolvedInput = strings.TrimSpace(fs.Arg(0))
+			if resolvedInput == "" {
+				return storeCLIOptions{}, fmt.Errorf("--input is required")
+			}
+		default:
+			return storeCLIOptions{}, fmt.Errorf("unexpected positional arguments %v; pass --input <path>", fs.Args())
+		}
+	}
+
 	if len(seeds) == 0 {
-		return fmt.Errorf("--seeds is required")
+		return storeCLIOptions{}, fmt.Errorf("--seeds is required")
 	}
 
-	inPath := fs.Arg(0)
-	data, err := os.ReadFile(inPath)
+	return storeCLIOptions{
+		inputPath:    resolvedInput,
+		checkpointID: *checkpointID,
+		seeds:        seeds,
+		relays:       relays,
+		psk:          *psk,
+		k:            *k,
+		m:            *m,
+		serializer:   *serName,
+		timeoutSec:   *timeoutSec,
+	}, nil
+}
+
+func runStore(args []string) error {
+	opts, err := parseStoreFlags(args)
 	if err != nil {
-		return fmt.Errorf("read input file %q: %w", inPath, err)
+		return err
+	}
+
+	data, err := os.ReadFile(opts.inputPath)
+	if err != nil {
+		return fmt.Errorf("read input file %q: %w", opts.inputPath, err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), *timeoutSec)
+	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), opts.timeoutSec)
 	client, err := raid.NewClient(ctx, raid.ClientConfig{
 		Host:       "",
 		Port:       0,
-		SeedAddrs:  seeds,
-		RelayAddrs: relays,
-		PSK:        *psk,
+		SeedAddrs:  opts.seeds,
+		RelayAddrs: opts.relays,
+		PSK:        opts.psk,
 		Timeouts:   timeouts,
 	})
 	if err != nil {
@@ -288,12 +341,12 @@ func runStore(args []string) error {
 	defer client.Close()
 
 	manifest, err := client.StoreCheckpoint(ctx, data, raid.StoreOptions{
-		CheckpointID: *checkpointID,
-		K:            *k,
-		M:            *m,
-		Serializer:   *serName,
+		CheckpointID: opts.checkpointID,
+		K:            opts.k,
+		M:            opts.m,
+		Serializer:   opts.serializer,
 		Metadata: map[string]any{
-			"filename": filepath.Base(inPath),
+			"filename": filepath.Base(opts.inputPath),
 			"size":     len(data),
 		},
 	})
@@ -313,8 +366,19 @@ func runStore(args []string) error {
 	return nil
 }
 
-func runRestore(args []string) error {
-	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+type restoreCLIOptions struct {
+	checkpointID string
+	outPath      string
+	seeds        []string
+	relays       []string
+	psk          string
+	serializer   string
+	timeoutSec   float64
+}
+
+func parseRestoreFlags(args []string) (restoreCLIOptions, error) {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	checkpointID := fs.String("checkpoint-id", "", "Checkpoint ID to restore (required)")
 	outPath := fs.String("out", "", "Path to write restored data (required)")
 	var seeds, relays stringListFlag
 	fs.Var(&seeds, "seeds", "Bootstrap passive peer multiaddr (required; repeatable or comma-separated)")
@@ -322,30 +386,63 @@ func runRestore(args []string) error {
 	psk := fs.String("psk", "", "Optional private network PSK (string, hex, V1 format, or file path)")
 	serName := fs.String("serializer", "tensor", "Activation serializer: tensor, raw, or json")
 	timeoutSec := fs.Float64("timeout", 0, "Override restore/chunk/DHT timeout in seconds")
-	_ = fs.Parse(args)
-
-	if fs.NArg() < 1 {
-		return fmt.Errorf("checkpoint ID is required")
+	if err := fs.Parse(args); err != nil {
+		return restoreCLIOptions{}, err
 	}
+
+	resolvedID := strings.TrimSpace(*checkpointID)
+	if resolvedID != "" {
+		if fs.NArg() > 0 {
+			return restoreCLIOptions{}, fmt.Errorf("unexpected positional arguments %v when --checkpoint-id is set", fs.Args())
+		}
+	} else {
+		switch fs.NArg() {
+		case 0:
+			return restoreCLIOptions{}, fmt.Errorf("--checkpoint-id is required")
+		case 1:
+			resolvedID = strings.TrimSpace(fs.Arg(0))
+			if resolvedID == "" {
+				return restoreCLIOptions{}, fmt.Errorf("--checkpoint-id is required")
+			}
+		default:
+			return restoreCLIOptions{}, fmt.Errorf("unexpected positional arguments %v; pass --checkpoint-id <id>", fs.Args())
+		}
+	}
+
 	if strings.TrimSpace(*outPath) == "" {
-		return fmt.Errorf("--out is required")
+		return restoreCLIOptions{}, fmt.Errorf("--out is required")
 	}
 	if len(seeds) == 0 {
-		return fmt.Errorf("--seeds is required")
+		return restoreCLIOptions{}, fmt.Errorf("--seeds is required")
 	}
 
-	chkID := fs.Arg(0)
+	return restoreCLIOptions{
+		checkpointID: resolvedID,
+		outPath:      *outPath,
+		seeds:        seeds,
+		relays:       relays,
+		psk:          *psk,
+		serializer:   *serName,
+		timeoutSec:   *timeoutSec,
+	}, nil
+}
+
+func runRestore(args []string) error {
+	opts, err := parseRestoreFlags(args)
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), *timeoutSec)
+	timeouts := applyTimeoutOverride(config.DefaultTimeouts(), opts.timeoutSec)
 	client, err := raid.NewClient(ctx, raid.ClientConfig{
 		Host:       "",
 		Port:       0,
-		SeedAddrs:  seeds,
-		RelayAddrs: relays,
-		PSK:        *psk,
+		SeedAddrs:  opts.seeds,
+		RelayAddrs: opts.relays,
+		PSK:        opts.psk,
 		Timeouts:   timeouts,
 	})
 	if err != nil {
@@ -354,19 +451,19 @@ func runRestore(args []string) error {
 	defer client.Close()
 
 	payload, meta, err := client.RestoreCheckpoint(ctx, raid.RestoreOptions{
-		CheckpointID: chkID,
-		Serializer:   *serName,
+		CheckpointID: opts.checkpointID,
+		Serializer:   opts.serializer,
 	})
 	if err != nil {
 		return err
 	}
 
-	if err := writeFileAtomic(*outPath, payload); err != nil {
-		return fmt.Errorf("write restored file %q: %w", *outPath, err)
+	if err := writeFileAtomic(opts.outPath, payload); err != nil {
+		return fmt.Errorf("write restored file %q: %w", opts.outPath, err)
 	}
 
 	metaJSON, _ := json.Marshal(meta)
-	fmt.Printf("Restored checkpoint [%s] to: %s (%d bytes)\n", chkID, *outPath, len(payload))
+	fmt.Printf("Restored checkpoint [%s] to: %s (%d bytes)\n", opts.checkpointID, opts.outPath, len(payload))
 	fmt.Printf("  Metadata: %s\n", string(metaJSON))
 	return nil
 }
