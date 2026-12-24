@@ -19,6 +19,7 @@ const (
 	StorageProtocolID     = "/opengp/storage/1.0.0"
 	DHTProtocolPrefix     = "/opengp"
 	NamespaceStorageIndex = "storage_index"
+	NamespaceGroupIndex   = "group_index"
 )
 
 // Wire framing limits.

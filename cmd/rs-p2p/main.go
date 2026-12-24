@@ -66,6 +66,8 @@ func main() {
 		err = runStore(args)
 	case "restore", "restore-activation":
 		err = runRestore(args)
+	case "client-daemon":
+		err = runClientDaemon(args)
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown subcommand: %q\n\n", cmd)
 		printUsage()
@@ -89,6 +91,7 @@ Commands:
   peer                Run a passive volunteer storage daemon
   store               RS-encode and store a checkpoint (alias: store-activation)
   restore             Retrieve and reconstruct a checkpoint (alias: restore-activation)
+  client-daemon       Run persistent non-storage HTTP client sidecar (dht.ModeClient)
   version             Print version and commit metadata
 
 Run "rs-p2p <command> --help" for command-specific flags.`)

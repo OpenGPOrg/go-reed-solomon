@@ -61,6 +61,7 @@ type Client struct {
 	seedByID  map[peer.ID][]multiaddr.Multiaddr
 	timeouts  config.Timeouts
 	logger    *slog.Logger
+	groupMu   sync.Mutex
 }
 
 // NewClient creates a go-libp2p RoleClient node and returns a ready Client.
