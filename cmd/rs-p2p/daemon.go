@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -146,18 +147,21 @@ func runClientDaemon(args []string) error {
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/octet-stream")
+		var buf bytes.Buffer
 		var hdr [4]byte
 		binary.LittleEndian.PutUint32(hdr[:], uint32(len(cps)))
-		_, _ = w.Write(hdr[:])
+		_, _ = buf.Write(hdr[:])
 		for _, cp := range cps {
 			var rec [12]byte
 			binary.LittleEndian.PutUint32(rec[0:4], cp.StartPos)
 			binary.LittleEndian.PutUint32(rec[4:8], cp.NTokens)
 			binary.LittleEndian.PutUint32(rec[8:12], uint32(len(cp.Payload)))
-			_, _ = w.Write(rec[:])
-			_, _ = w.Write(cp.Payload)
+			_, _ = buf.Write(rec[:])
+			_, _ = buf.Write(cp.Payload)
 		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+		_, _ = w.Write(buf.Bytes())
 	})
 
 	srv := &http.Server{
